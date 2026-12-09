@@ -30,6 +30,47 @@ function sanitizeRequestHeaders(headers: Headers) {
 
 const TIMEOUT = 30_000;
 
+function acceptsGzip(headers: Headers) {
+    let wildcard = false;
+    for (const entry of (headers.get("accept-encoding") ?? "").toLowerCase().split(",")) {
+        const [coding, weight = "q=1"] = entry.trim().split(/\s*;\s*/);
+        const match = /^q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(weight);
+        const allowed = !!match && Number(match[1]) > 0;
+        if (coding === "gzip") return allowed;
+        if (coding === "*") wildcard = allowed;
+    }
+    return wildcard;
+}
+
+async function deviceAssetResponse(response: Response, target: URL, options: RequestInit) {
+    let selected = response;
+    const sidecar = new URL(target);
+    sidecar.pathname += ".gz";
+    const requestHeaders = new Headers(options.headers);
+    if (acceptsGzip(requestHeaders)) {
+        requestHeaders.set("accept-encoding", "identity");
+        const archive = await fetch(sidecar, { ...options, headers: requestHeaders });
+        const type = archive.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+        const isArchive = type === "application/x-gzip" || type === "application/gzip" || type === "application/octet-stream";
+        if (archive.status === 304 || ((archive.status === 200 || archive.status === 206) && isArchive)) {
+            await response.body?.cancel();
+            selected = archive;
+        } else {
+            await archive.body?.cancel();
+        }
+    }
+
+    const headers = stripHopByHopHeaders(selected.headers);
+    const vary = (headers.get("vary") ?? "").toLowerCase().split(",").map(name => name.trim());
+    if (!vary.includes("*") && !vary.includes("accept-encoding")) headers.append("vary", "Accept-Encoding");
+    if (selected !== response) {
+        headers.set("content-type", target.pathname.endsWith(".css") ? "text/css" : "application/javascript");
+        headers.set("content-encoding", "gzip");
+        headers.delete("content-disposition");
+    }
+    return new Response(selected.body, { status: selected.status, headers });
+}
+
 export class ProxyServer {
     private server: Bun.Server<undefined>;
 
@@ -59,16 +100,19 @@ export class ProxyServer {
                 const timeoutId = setTimeout(() => controller.abort(), TIMEOUT);
 
                 try {
-                    const response = await fetch(targetUrl, {
+                    const options: RequestInit = {
                         method: req.method,
                         headers: sanitizeRequestHeaders(req.headers),
                         body: req.body,
                         signal: controller.signal,
                         redirect: "manual",
                         decompress: false,
-                    });
-
-                    clearTimeout(timeoutId);
+                    };
+                    const response = await fetch(targetUrl, options);
+                    if (response.status === 404 && (req.method === "GET" || req.method === "HEAD") &&
+                        url.pathname.startsWith("/doc/") && /\.(js|css)$/.test(url.pathname)) {
+                        return await deviceAssetResponse(response, new URL(targetUrl), options);
+                    }
 
                     return new Response(response.body, {
                         status: response.status,
@@ -76,13 +120,13 @@ export class ProxyServer {
                     });
 
                 } catch (error: any) {
-                    clearTimeout(timeoutId);
-
                     if (error.name === "AbortError") {
                         return new Response("Gateway Timeout", { status: 504 });
                     }
 
                     return new Response("Internal Server Error", { status: 500 });
+                } finally {
+                    clearTimeout(timeoutId);
                 }
             }
         });
