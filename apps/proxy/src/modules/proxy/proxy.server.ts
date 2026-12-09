@@ -1,32 +1,29 @@
-import type { ProxyRoute, RouteResponse } from "./proxy.schema";
 import { ProxyService } from "./proxy.service";
 
-function sanitizeResponseHeaders(headers: Headers) {
+function stripHopByHopHeaders(headers: Headers) {
     const cleaned = new Headers(headers);
-
-    cleaned.delete("content-length");
-    cleaned.delete("transfer-encoding");
-    cleaned.delete("content-encoding");
+    const connectionTokens = (headers.get("connection") ?? "").split(",");
+    for (const name of [
+        ...connectionTokens, "connection", "keep-alive", "proxy-authenticate",
+        "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade",
+    ]) {
+        const token = name.trim();
+        if (/^[!#$%&'*+.^_\x60|~0-9A-Za-z-]+$/.test(token)) cleaned.delete(token);
+    }
 
     return cleaned;
 }
 
 function sanitizeRequestHeaders(headers: Headers) {
-    const cleaned = new Headers(headers);
-
-    // Remove hop-by-hop headers (RFC 7230)
-    const hopByHop = [
-        "connection", "keep-alive", "proxy-authenticate",
-        "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade"
-    ];
-
-    hopByHop.forEach(h => cleaned.delete(h));
+    const cleaned = stripHopByHopHeaders(headers);
+    cleaned.delete("host");
 
     // Add X-Forwarded-* headers
     cleaned.set("x-forwarded-proto", "http");
     cleaned.set("x-forwarded-host", headers.get("host") || "");
 
-    cleaned.set("accept-encoding", "identity");
+    // Prevent fetch from advertising encodings on behalf of a client that sent none.
+    if (!cleaned.has("accept-encoding")) cleaned.set("accept-encoding", "identity");
 
     return cleaned;
 }
@@ -36,9 +33,17 @@ const TIMEOUT = 30_000;
 export class ProxyServer {
     private server: Bun.Server<undefined>;
 
-    constructor(private port: number, private proxyDomain?: string) {
+    get port() {
+        return this.server.port!;
+    }
+
+    stop() {
+        return this.server.stop(true);
+    }
+
+    constructor(port: number, private proxyDomain?: string) {
         this.server = Bun.serve({
-            port: this.port,
+            port,
             fetch: async (req: Request) => {
                 // Get the URL
                 const url = new URL(req.url);
@@ -60,14 +65,14 @@ export class ProxyServer {
                         body: req.body,
                         signal: controller.signal,
                         redirect: "manual",
-                        decompress: true,
+                        decompress: false,
                     });
 
                     clearTimeout(timeoutId);
 
                     return new Response(response.body, {
                         status: response.status,
-                        headers: sanitizeResponseHeaders(response.headers),
+                        headers: stripHopByHopHeaders(response.headers),
                     });
 
                 } catch (error: any) {

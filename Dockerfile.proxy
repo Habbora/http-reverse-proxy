@@ -1,46 +1,25 @@
 # syntax=docker/dockerfile:1
 FROM oven/bun:1 AS base
+WORKDIR /app
 
-# Install dependencies only when needed
 FROM base AS deps
-WORKDIR /app
+COPY package.json bun.lock ./
+COPY apps/dashboard/package.json apps/dashboard/package.json
+COPY apps/proxy/package.json apps/proxy/package.json
+RUN bun install --frozen-lockfile --filter proxy --linker hoisted
 
-# Copy only the necessary files for install from the proxy app
-COPY apps/proxy/package.json apps/proxy/bun.lock* ./
-
-# Install dependencies
-RUN bun install --frozen-lockfile
-
-# Rebuild the source code only when needed
-FROM base AS builder
-WORKDIR /app
-COPY --from=deps /app/node_modules ./node_modules
-COPY apps/proxy .
-
-# Production image
 FROM base AS runner
-WORKDIR /app
-
 ENV NODE_ENV=production
 
-# Copy necessary files
-# We need node_modules for runtime dependencies
-COPY --from=builder --chown=bun:bun /app/node_modules ./node_modules
-# Copy source code
-COPY --from=builder --chown=bun:bun /app/src ./src
-COPY --from=builder --chown=bun:bun /app/package.json ./package.json
-# Copy drizzle migrations if needed
-COPY --from=builder --chown=bun:bun /app/drizzle ./drizzle
-COPY --from=builder --chown=bun:bun /app/drizzle.config.ts ./drizzle.config.ts
+COPY --from=deps /app/node_modules ./node_modules
+COPY apps/proxy/src ./src
+COPY apps/proxy/package.json apps/proxy/drizzle.config.ts ./
+COPY apps/proxy/drizzle ./drizzle
 
-# Create data directory for sqlite
-RUN mkdir -p /data && chown -R bun:bun /data
+RUN mkdir -p /data && chown bun:bun /data
 ENV DB_FILE_NAME=/data/db.sqlite
 VOLUME ["/data"]
 
 USER bun
-
-EXPOSE 4000
-EXPOSE 4001
-
+EXPOSE 4000 4001
 CMD ["bun", "src/index.ts"]
