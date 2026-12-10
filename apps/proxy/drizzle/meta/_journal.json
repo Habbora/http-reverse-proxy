@@ -15,6 +15,13 @@
       "when": 1796911419923,
       "tag": "0001_per_route_forwarding",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796912044657,
+      "tag": "0002_enable_link_translation",
+      "breakpoints": true
     }
   ]
 }

@@ -38,7 +38,7 @@ export class ProxyService {
         }
 
         const [dbRoute] = await db.insert(proxyRoutesTable)
-            .values(createRoute)
+            .values({ ...createRoute, rewriteLinks: createRoute.rewriteLinks ?? true })
             .returning();
 
         await ProxyService.loadProxyRoutes();

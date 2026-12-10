@@ -6,7 +6,7 @@ import { startTransition, useState } from "react";
 import { updateActiveAction } from "./actions";
 import type { ProxyRoute as Endpoint, SaveRouteResult } from "@/lib/proxy/types";
 
-const emptyForm = { proxyName: "", targetUrl: "", rewriteLinks: false, precompressedAssets: false, aliases: "" };
+const emptyForm = { proxyName: "", targetUrl: "", rewriteLinks: true, precompressedAssets: false, aliases: "" };
 
 type Props = {
   initialEndpoints: Endpoint[];

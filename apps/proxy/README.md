@@ -7,7 +7,7 @@ PROXY_PORT=4000
 
 ## Per-route forwarding options
 
-By default, the proxy streams request and response bodies directly between the client and the configured upstream. For absolute `Location` and `Content-Location` headers pointing to the upstream, it translates the origin to the public origin of the route.
+New routes translate internal links by default. Disable `rewriteLinks` on a route to stream all request and response bodies directly. The proxy also translates absolute `Location` and `Content-Location` headers pointing to the upstream to the public origin of the route.
 
 Set forwarding options when creating or editing a route in the dashboard, or send them in the JSON body of `POST /proxy` or `PUT /proxy/:id`. A partial update can enable these features on an existing route.
 
@@ -19,4 +19,4 @@ Set forwarding options when creating or editing a route in the dashboard, or sen
 - `originAliases` lists additional HTTP(S) origins owned by this route for link translation. Include the scheme, host and optional port. Enable `rewriteLinks` to use these aliases.
 - `precompressedAssets` enables a second upstream request for a matching `.js.gz` or `.css.gz` when a `GET` or `HEAD` for the original file returns `404` and the client accepts gzip.
 
-Both switches default to `false`, and aliases default to an empty list. Each change applies to the selected route when saved and persists in the proxy database.
+The creation API defaults `rewriteLinks` to `true`, `precompressedAssets` to `false` and aliases to an empty list. Migration `0002` enables link translation once for existing routes. Later edits persist across restarts, including an explicit `rewriteLinks: false`.
