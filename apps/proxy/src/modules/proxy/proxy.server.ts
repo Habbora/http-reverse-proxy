@@ -1,4 +1,5 @@
 import { ProxyService } from "./proxy.service";
+import { browserToDevice, deviceToBrowser, isMetadata, rewriteLocation, rewriteMetadata } from "./device-links";
 
 function stripHopByHopHeaders(headers: Headers) {
     const cleaned = new Headers(headers);
@@ -14,13 +15,16 @@ function stripHopByHopHeaders(headers: Headers) {
     return cleaned;
 }
 
-function sanitizeRequestHeaders(headers: Headers) {
+function sanitizeRequestHeaders(headers: Headers, publicOrigin: string, target: URL) {
     const cleaned = stripHopByHopHeaders(headers);
     cleaned.delete("host");
 
     // Add X-Forwarded-* headers
-    cleaned.set("x-forwarded-proto", "http");
+    cleaned.set("x-forwarded-proto", new URL(publicOrigin).protocol.slice(0, -1));
     cleaned.set("x-forwarded-host", headers.get("host") || "");
+    if (cleaned.get("origin") === publicOrigin) cleaned.set("origin", target.origin);
+    const referer = cleaned.get("referer");
+    if (referer?.startsWith(publicOrigin + "/")) cleaned.set("referer", target.origin + referer.slice(publicOrigin.length));
 
     // Prevent fetch from advertising encodings on behalf of a client that sent none.
     if (!cleaned.has("accept-encoding")) cleaned.set("accept-encoding", "identity");
@@ -94,29 +98,50 @@ export class ProxyServer {
                 if (!targetServer) return new Response("Not Found", { status: 404 });
 
                 // Build the target URL
-                const targetUrl = targetServer + url.pathname + url.search;
+                const targetUrl = new URL(targetServer.replace(/\/$/, "") + url.pathname + url.search);
+                const publicOrigin = req.headers.get("x-forwarded-proto") === "https"
+                    ? "https://" + url.host : url.origin;
 
                 const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(), TIMEOUT);
 
                 try {
-                    const options: RequestInit = {
+                    const headers = sanitizeRequestHeaders(req.headers, publicOrigin, targetUrl);
+                    let requestBody: BodyInit | null = req.body;
+                    const isFaceWrite = /^\/ISAPI\/(?:Intelligent\/FDLib|AccessControl\/Face[^/]*)\//i.test(url.pathname);
+                    if (requestBody && isFaceWrite && (req.method === "POST" || req.method === "PUT") &&
+                        isMetadata(headers) && !headers.has("content-encoding") &&
+                        !headers.has("content-md5") && !headers.has("content-digest") && !headers.has("digest") &&
+                        !/qop="?auth-int/i.test(headers.get("authorization") ?? "")) {
+                        const length = headers.get("content-length");
+                        const rewritten = rewriteMetadata(requestBody, headers, browserToDevice(targetUrl, publicOrigin));
+                        // Embedded servers often require Content-Length for small JSON/XML registration requests.
+                        requestBody = length !== null && Number(length) <= 128 * 1024
+                            ? await new Response(rewritten).arrayBuffer() : rewritten;
+                    }
+                    const options = {
                         method: req.method,
-                        headers: sanitizeRequestHeaders(req.headers),
-                        body: req.body,
+                        headers,
+                        body: requestBody,
                         signal: controller.signal,
-                        redirect: "manual",
+                        redirect: "manual" as const,
                         decompress: false,
                     };
                     const response = await fetch(targetUrl, options);
                     if (response.status === 404 && (req.method === "GET" || req.method === "HEAD") &&
                         url.pathname.startsWith("/doc/") && /\.(js|css)$/.test(url.pathname)) {
-                        return await deviceAssetResponse(response, new URL(targetUrl), options);
+                        return await deviceAssetResponse(response, targetUrl, options);
                     }
 
-                    return new Response(response.body, {
+                    const responseHeaders = stripHopByHopHeaders(response.headers);
+                    const outward = deviceToBrowser(targetUrl, publicOrigin);
+                    rewriteLocation(responseHeaders, outward);
+                    const metadata = /^\/ISAPI\//i.test(url.pathname) && isMetadata(responseHeaders);
+                    const body = response.body && metadata && response.status !== 206 && !responseHeaders.has("content-range")
+                        ? rewriteMetadata(response.body, responseHeaders, outward) : response.body;
+                    return new Response(body, {
                         status: response.status,
-                        headers: stripHopByHopHeaders(response.headers),
+                        headers: responseHeaders,
                     });
 
                 } catch (error: any) {
