@@ -1,5 +1,5 @@
 import { ProxyService } from "./proxy.service";
-import { browserToDevice, deviceToBrowser, isMetadata, rewriteLocation, rewriteMetadata } from "./device-links";
+import { inwardLinks, outwardLinks, isMetadata, rewriteLocation, rewriteMetadata } from "./origin-links";
 
 function stripHopByHopHeaders(headers: Headers) {
     const cleaned = new Headers(headers);
@@ -15,16 +15,20 @@ function stripHopByHopHeaders(headers: Headers) {
     return cleaned;
 }
 
-function sanitizeRequestHeaders(headers: Headers, publicOrigin: string, target: URL) {
+function sanitizeRequestHeaders(headers: Headers, publicOrigin: string, target: URL, rewriteLinks: boolean) {
     const cleaned = stripHopByHopHeaders(headers);
     cleaned.delete("host");
 
     // Add X-Forwarded-* headers
     cleaned.set("x-forwarded-proto", new URL(publicOrigin).protocol.slice(0, -1));
     cleaned.set("x-forwarded-host", headers.get("host") || "");
-    if (cleaned.get("origin") === publicOrigin) cleaned.set("origin", target.origin);
-    const referer = cleaned.get("referer");
-    if (referer?.startsWith(publicOrigin + "/")) cleaned.set("referer", target.origin + referer.slice(publicOrigin.length));
+    if (rewriteLinks) {
+        if (cleaned.get("origin") === publicOrigin) cleaned.set("origin", target.origin);
+        const referer = cleaned.get("referer");
+        if (referer?.startsWith(publicOrigin + "/")) {
+            cleaned.set("referer", target.origin + target.pathname.replace(/\/$/, "") + referer.slice(publicOrigin.length));
+        }
+    }
 
     // Prevent fetch from advertising encodings on behalf of a client that sent none.
     if (!cleaned.has("accept-encoding")) cleaned.set("accept-encoding", "identity");
@@ -33,6 +37,12 @@ function sanitizeRequestHeaders(headers: Headers, publicOrigin: string, target: 
 }
 
 const TIMEOUT = 30_000;
+
+function canTransform(headers: Headers) {
+    return isMetadata(headers) && !headers.has("content-range") &&
+        !/(?:^|,)\s*no-transform\s*(?:,|$)/i.test(headers.get("cache-control") ?? "") &&
+        !["content-md5", "digest", "content-digest", "repr-digest", "signature", "signature-input"].some(h => headers.has(h));
+}
 
 function acceptsGzip(headers: Headers) {
     let wildcard = false;
@@ -46,7 +56,7 @@ function acceptsGzip(headers: Headers) {
     return wildcard;
 }
 
-async function deviceAssetResponse(response: Response, target: URL, options: RequestInit) {
+async function precompressedResponse(response: Response, target: URL, options: RequestInit) {
     let selected = response;
     const sidecar = new URL(target);
     sidecar.pathname += ".gz";
@@ -93,12 +103,13 @@ export class ProxyServer {
                 // Get the URL
                 const url = new URL(req.url);
 
-                // Match the proxy subdomain to the target server
-                const targetServer = this.matchProxySubDomain(url.hostname);
-                if (!targetServer) return new Response("Not Found", { status: 404 });
+                const route = ProxyService.resolveTargetProxy(url.hostname);
+                if (!route) return new Response("Not Found", { status: 404 });
 
-                // Build the target URL
-                const targetUrl = new URL(targetServer.replace(/\/$/, "") + url.pathname + url.search);
+                const upstream = new URL(route.targetUrl);
+                const targetUrl = new URL(upstream);
+                targetUrl.pathname = upstream.pathname.replace(/\/$/, "") + url.pathname;
+                if (url.search) targetUrl.search += (targetUrl.search ? "&" : "?") + url.search.slice(1);
                 const publicOrigin = req.headers.get("x-forwarded-proto") === "https"
                     ? "https://" + url.host : url.origin;
 
@@ -106,16 +117,13 @@ export class ProxyServer {
                 const timeoutId = setTimeout(() => controller.abort(), TIMEOUT);
 
                 try {
-                    const headers = sanitizeRequestHeaders(req.headers, publicOrigin, targetUrl);
+                    const headers = sanitizeRequestHeaders(req.headers, publicOrigin, upstream, route.rewriteLinks);
                     let requestBody: BodyInit | null = req.body;
-                    const isFaceWrite = /^\/ISAPI\/(?:Intelligent\/FDLib|AccessControl\/Face[^/]*)\//i.test(url.pathname);
-                    if (requestBody && isFaceWrite && (req.method === "POST" || req.method === "PUT") &&
-                        isMetadata(headers) && !headers.has("content-encoding") &&
-                        !headers.has("content-md5") && !headers.has("content-digest") && !headers.has("digest") &&
+                    if (route.rewriteLinks && requestBody && canTransform(headers) && !headers.has("content-encoding") &&
                         !/qop="?auth-int/i.test(headers.get("authorization") ?? "")) {
                         const length = headers.get("content-length");
-                        const rewritten = rewriteMetadata(requestBody, headers, browserToDevice(targetUrl, publicOrigin));
-                        // Embedded servers often require Content-Length for small JSON/XML registration requests.
+                        const rewritten = rewriteMetadata(requestBody, headers, inwardLinks(upstream, publicOrigin));
+                        // Preserve a known length for upstreams that reject chunked requests.
                         requestBody = length !== null && Number(length) <= 128 * 1024
                             ? await new Response(rewritten).arrayBuffer() : rewritten;
                     }
@@ -128,16 +136,15 @@ export class ProxyServer {
                         decompress: false,
                     };
                     const response = await fetch(targetUrl, options);
-                    if (response.status === 404 && (req.method === "GET" || req.method === "HEAD") &&
-                        url.pathname.startsWith("/doc/") && /\.(js|css)$/.test(url.pathname)) {
-                        return await deviceAssetResponse(response, targetUrl, options);
+                    if (route.precompressedAssets && response.status === 404 && (req.method === "GET" || req.method === "HEAD") &&
+                        /\.(js|css)$/.test(url.pathname)) {
+                        return await precompressedResponse(response, targetUrl, options);
                     }
 
                     const responseHeaders = stripHopByHopHeaders(response.headers);
-                    const outward = deviceToBrowser(targetUrl, publicOrigin);
+                    const outward = outwardLinks(upstream, publicOrigin, route.rewriteLinks ? route.originAliases : []);
                     rewriteLocation(responseHeaders, outward);
-                    const metadata = /^\/ISAPI\//i.test(url.pathname) && isMetadata(responseHeaders);
-                    const body = response.body && metadata && response.status !== 206 && !responseHeaders.has("content-range")
+                    const body = route.rewriteLinks && response.body && response.status !== 206 && canTransform(responseHeaders)
                         ? rewriteMetadata(response.body, responseHeaders, outward) : response.body;
                     return new Response(body, {
                         status: response.status,
@@ -157,9 +164,6 @@ export class ProxyServer {
         });
     }
 
-    private matchProxySubDomain = (domain: string) => {
-        return ProxyService.resolveTargetProxy(domain)?.targetUrl;
-    }
 }
 
 export const startProxyServer = async (port: number, proxyDomain?: string) => {

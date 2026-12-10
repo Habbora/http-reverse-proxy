@@ -41,7 +41,7 @@ export async function createProxyRoute(
     method: "POST",
     body: JSON.stringify(parsedInput),
   });
-  return res.json();
+  return ProxyRoute.parse(await res.json());
 }
 
 export async function updateProxyRoute(
@@ -49,11 +49,11 @@ export async function updateProxyRoute(
   input: UpdateProxyRouteInput,
 ): Promise<ProxyRoute> {
   const parsedInput = UpdateProxyRouteInput.parse(input);
-  return callProxyApi(id, {
+  const res = await callProxyApi(id, {
     method: "PUT",
     body: JSON.stringify(parsedInput),
-  }).then((res) => res.json())
-    .catch((error: ProxyApiError) => getProxyErrorInfo(error));
+  });
+  return ProxyRoute.parse(await res.json());
 }
 
 export async function deleteProxyRoute(id: string): Promise<ProxyRoute> {

@@ -4,15 +4,17 @@ import type { ProxyServer } from "./proxy.server";
 
 const routeId = "assettest";
 const publicHost = routeId + ".proxy.test";
-const asset = "/doc/js/hui_chunk.js?version=ab%2Fcd";
+const plainRouteId = "ordinary";
+const plainHost = plainRouteId + ".proxy.test";
+const asset = "/assets/main.js?version=ab%2Fcd";
 const script = Buffer.from("window.appReady = true;");
 const compressedScript = gzipSync(script);
 const query = "?version=ab%2Fcd";
 const sidecarRequests: string[] = [];
 const compressedCss = gzipSync(Buffer.from("body { color: red; }"));
 const sidecars = new Map([
-    ["/doc/js/app.js.gz", compressedScript],
-    ["/doc/css/app.css.gz", compressedCss],
+    ["/assets/scripts/app.js.gz", compressedScript],
+    ["/static/styles/app.css.gz", compressedCss],
 ]);
 
 let origin: Bun.Server<undefined>;
@@ -33,9 +35,10 @@ beforeAll(async () => {
                 if (request.headers.get("host") !== origin.url.host) {
                     return new Response("Unknown asset or host", { status: 404 });
                 }
-                if (request.headers.get("x-forwarded-host") !== publicHost) {
+                if (![publicHost, plainHost].includes(request.headers.get("x-forwarded-host") ?? "")) {
                     return new Response("Missing public host", { status: 400 });
                 }
+                if (url.pathname === "/api/link") return Response.json({ url: origin.url.origin + "/anything" });
                 if (url.pathname + url.search !== asset) {
                     sidecarRequests.push(request.method + " " + url.pathname + url.search);
                     const file = sidecars.get(url.pathname);
@@ -57,9 +60,12 @@ beforeAll(async () => {
                 }
             },
         });
-        proxyRoutesCache.set(routeId, {
-            id: routeId, isActive: true, proxyName: "Test device", targetUrl: origin.url.origin,
-        });
+        for (const id of [routeId, plainRouteId]) {
+            proxyRoutesCache.set(id, {
+                id, isActive: true, proxyName: id, targetUrl: origin.url.origin,
+                rewriteLinks: false, originAliases: [], precompressedAssets: id === routeId,
+            });
+        }
         proxy = new ProxyServer(0, "proxy.test");
     } finally {
         if (previousDatabase === undefined) delete process.env.DB_FILE_NAME;
@@ -70,11 +76,15 @@ beforeAll(async () => {
 afterAll(async () => {
     await proxy?.stop();
     await origin?.stop(true);
-    if (origin) (await import("./proxy.service")).proxyRoutesCache.delete(routeId);
+    if (origin) {
+        const { proxyRoutesCache } = await import("./proxy.service");
+        proxyRoutesCache.delete(routeId);
+        proxyRoutesCache.delete(plainRouteId);
+    }
 });
 
 for (const encoding of ["gzip", "identity"] as const) {
-    test(`forwards the device asset and its ${encoding} representation`, async () => {
+    test(`forwards the upstream asset and its ${encoding} representation`, async () => {
         const response = await fetch(`http://127.0.0.1:${proxy.port}${asset}`, {
             headers: { Host: publicHost, "Accept-Encoding": encoding },
             decompress: false,
@@ -86,17 +96,17 @@ for (const encoding of ["gzip", "identity"] as const) {
     });
 }
 
-function requestAsset(path: string, encoding: string, method = "GET") {
+function requestAsset(path: string, encoding: string, method = "GET", host = publicHost) {
     return fetch(`http://127.0.0.1:${proxy.port}${path}${query}`, {
         method,
-        headers: { Host: publicHost, "Accept-Encoding": encoding },
+        headers: { Host: host, "Accept-Encoding": encoding },
         decompress: false,
     });
 }
 
 for (const { path, type, bytes } of [
-    { path: "/doc/js/app.js", type: /^(application|text)\/javascript\b/i, bytes: compressedScript },
-    { path: "/doc/css/app.css", type: /^text\/css\b/i, bytes: compressedCss },
+    { path: "/assets/scripts/app.js", type: /^(application|text)\/javascript\b/i, bytes: compressedScript },
+    { path: "/static/styles/app.css", type: /^text\/css\b/i, bytes: compressedCss },
 ]) {
     for (const method of ["GET", "HEAD"]) {
         test(`${method} serves the precompressed ${path} to gzip clients`, async () => {
@@ -113,11 +123,11 @@ for (const { path, type, bytes } of [
 }
 
 for (const [method, path, encoding] of [
-    ["GET", "/doc/js/app.js", "identity"],
-    ["GET", "/doc/js/app.js", "gzip;q=0, *;q=1"],
-    ["POST", "/doc/js/app.js", "gzip"],
+    ["GET", "/assets/scripts/app.js", "identity"],
+    ["GET", "/assets/scripts/app.js", "gzip;q=0, *;q=1"],
+    ["POST", "/assets/scripts/app.js", "gzip"],
     ["GET", "/api/status", "gzip"],
-    ["GET", "/api/status.js", "gzip"],
+    ["GET", "/api/status.json", "gzip"],
 ] as const) {
     test(`${method} ${path} with ${encoding} keeps the original 404`, async () => {
         sidecarRequests.length = 0;
@@ -129,8 +139,22 @@ for (const [method, path, encoding] of [
 }
 
 test("keeps the original 404 when the precompressed asset is missing too", async () => {
-    const response = await requestAsset("/doc/js/missing.js", "gzip");
+    const response = await requestAsset("/assets/scripts/missing.js", "gzip");
     expect(response.status).toBe(404);
     expect(await response.text()).toBe("Original missing asset");
     expect(response.headers.get("content-encoding")).toBeNull();
+});
+
+test("a default route forwards a missing script once even when an archive exists", async () => {
+    sidecarRequests.length = 0;
+    const path = "/assets/scripts/app.js";
+    const response = await requestAsset(path, "gzip", "GET", plainHost);
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("Original missing asset");
+    expect(sidecarRequests).toEqual(["GET " + path + query]);
+});
+
+test("enabling precompressed assets alone leaves metadata URLs unchanged", async () => {
+    const res = await requestAsset("/api/link", "gzip");
+    expect(await res.json()).toEqual({ url: origin.url.origin + "/anything" });
 });

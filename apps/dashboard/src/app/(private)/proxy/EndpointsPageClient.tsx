@@ -4,19 +4,14 @@ import Link from "next/link";
 import type React from "react";
 import { startTransition, useState } from "react";
 import { updateActiveAction } from "./actions";
+import type { ProxyRoute as Endpoint, SaveRouteResult } from "@/lib/proxy/types";
 
-type Endpoint = {
-  id: string;
-  isActive: boolean;
-  proxyName: string;
-  proxyUrl: string;
-  targetUrl: string;
-}
+const emptyForm = { proxyName: "", targetUrl: "", rewriteLinks: false, precompressedAssets: false, aliases: "" };
 
 type Props = {
   initialEndpoints: Endpoint[];
-  createRouteAction: (formData: FormData) => Promise<Endpoint>;
-  updateRouteAction: (id: string, formData: FormData) => Promise<Endpoint>;
+  createRouteAction: (formData: FormData) => Promise<SaveRouteResult>;
+  updateRouteAction: (id: string, formData: FormData) => Promise<SaveRouteResult>;
   deleteRouteAction: (id: string) => Promise<Endpoint>;
 };
 
@@ -32,35 +27,26 @@ export default function EndpointsPageClient({
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
 
-  const [formData, setFormData] = useState<Omit<Endpoint, "id" | "isActive" | "proxyUrl">>({
-    targetUrl: "",
-    proxyName: "",
-  });
+  const [formData, setFormData] = useState(emptyForm);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const handleOpenModal = (endpoint?: Endpoint) => {
-    if (endpoint) {
-      setEditingId(endpoint.id);
-      setFormData({
-        proxyName: endpoint.proxyName,
-        targetUrl: endpoint.targetUrl,
-      });
-    } else {
-      setEditingId(null);
-      setFormData({
-        proxyName: "",
-        targetUrl: "",
-      });
-    }
+    setEditingId(endpoint?.id ?? null);
+    setFormData(endpoint ? {
+      proxyName: endpoint.proxyName,
+      targetUrl: endpoint.targetUrl,
+      rewriteLinks: endpoint.rewriteLinks ?? false,
+      precompressedAssets: endpoint.precompressedAssets ?? false,
+      aliases: endpoint.originAliases?.join("\n") ?? "",
+    } : emptyForm);
+    setFormError(null);
     setIsModalOpen(true);
   };
 
   const handleCloseModal = () => {
     setIsModalOpen(false);
     setEditingId(null);
-    setFormData({
-      proxyName: "",
-      targetUrl: "",
-    });
   };
 
   const handleDeleteSubmit = (id: string, event: React.FormEvent) => {
@@ -93,28 +79,27 @@ export default function EndpointsPageClient({
     });
   };
 
-  const handleFormAction = (formDataFromAction: FormData) => {
-    startTransition(async () => {
-      if (editingId) {
-        const updated = await updateRouteAction(editingId, formDataFromAction);
-        setEndpoints(
-          endpoints.map((ep) =>
-            ep.id === updated.id ? updated : ep,
-          ),
-        );
-      } else {
-        const created = await createRouteAction(formDataFromAction);
-        setEndpoints([...endpoints, created]);
+  const handleFormAction = async (data: FormData) => {
+    if (saving) return;
+    setSaving(true);
+    setFormError(null);
+    try {
+      data.set("rewriteLinks", String(formData.rewriteLinks));
+      data.set("precompressedAssets", String(formData.precompressedAssets));
+      const result = editingId ? await updateRouteAction(editingId, data) : await createRouteAction(data);
+      if (!result.ok) {
+        setFormError(result.error);
+        return;
       }
-
-      // aqui é só UI / client
-      setIsModalOpen(false);
-      setEditingId(null);
-      setFormData({
-        proxyName: "",
-        targetUrl: "",
-      });
-    });
+      setEndpoints(current => editingId
+        ? current.map(ep => ep.id === editingId ? result.route : ep)
+        : [...current, result.route]);
+      handleCloseModal();
+    } catch {
+      setFormError("Não foi possível salvar a rota. Tente novamente.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -271,12 +256,30 @@ export default function EndpointsPageClient({
                   className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 outline-none transition-all"
                 />
               </div>
-              <div className="bg-blue-50 dark:bg-blue-900/20 p-4 rounded-lg text-sm text-blue-800 dark:text-blue-200 mt-4">
-                O ID do endpoint (subdomínio) será gerado automaticamente pelo sistema.
-              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={formData.rewriteLinks}
+                  onChange={e => setFormData({ ...formData, rewriteLinks: e.target.checked })} />
+                Traduzir links internos
+              </label>
+              {formData.rewriteLinks && (
+                <label className="block text-sm">
+                  Origens adicionais (uma por linha)
+                  <textarea name="originAliases" rows={2} value={formData.aliases}
+                    placeholder="http://servico.interno:8080"
+                    onChange={e => setFormData({ ...formData, aliases: e.target.value })}
+                    className="mt-1 w-full rounded-lg border border-gray-300 dark:border-gray-600 px-3 py-2 dark:bg-gray-900" />
+                </label>
+              )}
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={formData.precompressedAssets}
+                  onChange={e => setFormData({ ...formData, precompressedAssets: e.target.checked })} />
+                Usar arquivos pré-comprimidos (.js.gz e .css.gz)
+              </label>
+              {formError && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{formError}</p>}
               <div className="flex justify-end gap-3 mt-6">
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={handleCloseModal}
                   className="px-4 py-2 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors"
                 >
@@ -284,9 +287,10 @@ export default function EndpointsPageClient({
                 </button>
                 <button
                   type="submit"
+                  disabled={saving}
                   className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors font-medium"
                 >
-                  {editingId ? "Salvar Alterações" : "Criar Endpoint"}
+                  {saving ? "Salvando…" : editingId ? "Salvar Alterações" : "Criar Endpoint"}
                 </button>
               </div>
             </form>

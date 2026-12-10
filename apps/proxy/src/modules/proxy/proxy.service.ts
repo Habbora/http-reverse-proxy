@@ -9,28 +9,20 @@ export const proxyRoutesCache = new Map<string, ProxyRoute>();
 export class ProxyService {
 
     static async loadProxyRoutes() {
+        const routesDb = db.select().from(proxyRoutesTable).all();
         proxyRoutesCache.clear();
-        const routesDb = await db.select().from(proxyRoutesTable);
         routesDb.forEach((route) => proxyRoutesCache.set(route.id, route));
     }
 
     static resolveTargetProxy(hostname: string): ProxyRoute | undefined {
-        for (const [id, route] of proxyRoutesCache) {
-            if (!route.isActive) continue;
-            if (hostname.includes(id)) return route;
-        }
-        return undefined;
+        const [id] = hostname.toLowerCase().split(".", 1);
+        const route = id && proxyRoutesCache.get(id);
+        return route && route.isActive ? route : undefined;
     }
 
     static toRouteResponse(route: ProxyRoute): RouteResponse {
         const url = toDomainUrl(route.id, "http");
-        return {
-            id: route.id,
-            isActive: route.isActive,
-            proxyName: route.proxyName,
-            targetUrl: route.targetUrl,
-            proxyUrl: url,
-        }
+        return { ...route, proxyUrl: url };
     }
 
     static async getRoutes(): Promise<RouteResponse[]> {
@@ -46,7 +38,7 @@ export class ProxyService {
         }
 
         const [dbRoute] = await db.insert(proxyRoutesTable)
-            .values({ proxyName: createRoute.proxyName, targetUrl: createRoute.targetUrl })
+            .values(createRoute)
             .returning();
 
         await ProxyService.loadProxyRoutes();

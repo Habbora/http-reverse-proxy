@@ -6,4 +6,7 @@ export const proxyRoutesTable = sqliteTable("proxy_routes_table", {
     isActive: integer("is_active", { mode: "boolean" }).notNull().default(true),
     proxyName: text("proxy_name").notNull().unique(),
     targetUrl: text("target_url").notNull(),
+    rewriteLinks: integer("rewrite_links", { mode: "boolean" }).notNull().default(false),
+    originAliases: text("origin_aliases", { mode: "json" }).$type<string[]>().notNull().default([]),
+    precompressedAssets: integer("precompressed_assets", { mode: "boolean" }).notNull().default(false),
 })

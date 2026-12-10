@@ -10,14 +10,11 @@ export const routeRoute = new Elysia
         return await ProxyService.getRoutes();
     })
     .post("/", async ({ body }) => {
-        const data = await ProxyService.createRoute(body);
-        console.log(data);
-        return data;
+        return await ProxyService.createRoute(body);
     }, {
         body: CreateRouteSchema,
     })
     .put("/:id", async ({ params: { id }, body }) => {
-        console.log(body);
         return await ProxyService.updateRoute(id, body);
     }, {
         body: UpdateRouteSchema,
